@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert an RPG Maker MV map JSON file into a searchable HTML event browser."""
+"""Convert RPG Maker MV map or common-event JSON into searchable HTML."""
 
 import argparse
 import html
@@ -141,6 +141,12 @@ TRIGGERS = {
     4: "Parallel",
 }
 
+COMMON_EVENT_TRIGGERS = {
+    0: "Manual (no automatic trigger)",
+    1: "Autorun",
+    2: "Parallel",
+}
+
 
 def readable_commands(commands):
     """Name commands and combine their continuation lines."""
@@ -235,6 +241,28 @@ def activation_command(map_id, event):
     )
 
 
+def common_event_command(event):
+    event_id = int(event["id"])
+    trigger = int(event.get("trigger", 0))
+
+    if trigger == 0:
+        return f"$gameTemp.reserveCommonEvent({event_id});", (
+            "Queues this common event to run on the active map."
+        )
+
+    switch_id = int(event.get("switchId", 0))
+    if switch_id:
+        return (
+            f"$gameSwitches.setValue({switch_id},true);$gameMap.refresh();",
+            f"Turns switch {switch_id} ON to activate this common event.",
+        )
+
+    return (
+        f"$gameTemp.reserveCommonEvent({event_id});",
+        "Queues this common event because it has no activation switch.",
+    )
+
+
 def render_command(command, number):
     extra = ""
     if "picture_name" in command:
@@ -267,17 +295,40 @@ def render_command(command, number):
     )
 
 
-def render_event(event, map_id):
+def render_event(event, map_id=None, common_event=False):
     event_id = escape(event.get("id", "?"))
     name = escape(event.get("name", "(unnamed)"))
-    x = escape(event.get("x", "?"))
-    y = escape(event.get("y", "?"))
-    command = escape(activation_command(map_id, event))
+    if common_event:
+        raw_command, action_note = common_event_command(event)
+        event_pages = [{
+            "trigger": event.get("trigger"),
+            "switchId": event.get("switchId"),
+            "list": event.get("list", []),
+        }]
+        event_label = "Common event"
+        position = ""
+        button_label = "Copy activate command"
+    else:
+        raw_command = activation_command(map_id, event)
+        action_note = (
+            f"Sets switch {required_switch(event)} ON to satisfy an event-page condition."
+            if required_switch(event)
+            else "Does not change switches."
+        )
+        event_pages = event.get("pages", [])
+        event_label = "Event"
+        position = (
+            f' <span class="position">({escape(event.get("x", "?"))}, '
+            f'{escape(event.get("y", "?"))})</span>'
+        )
+        button_label = "Copy teleport + activate command"
+    command = escape(raw_command)
     search_text = escape(pretty_json(event))
     pages_html = []
 
-    for page_number, page in enumerate(event.get("pages", []), start=1):
-        trigger = TRIGGERS.get(page.get("trigger"), "Unknown")
+    for page_number, page in enumerate(event_pages, start=1):
+        trigger_names = COMMON_EVENT_TRIGGERS if common_event else TRIGGERS
+        trigger = trigger_names.get(page.get("trigger"), "Unknown")
         setup = {key: value for key, value in page.items() if key != "list"}
         commands = readable_commands(page.get("list", []))
         command_html = "\n".join(
@@ -292,45 +343,56 @@ def render_event(event, map_id):
             f'<ol class="commands">{command_html}</ol></details>'
         )
 
-    switch_id = required_switch(event)
-    switch_note = (
-        f"Sets switch {switch_id} ON to satisfy an event-page condition."
-        if switch_id
-        else "Does not change switches."
-    )
     note = event.get("note", "")
     note_html = f'<p class="note">Note: {escape(note)}</p>' if note else ""
     return (
         f'<details class="event" data-search="{search_text}">'
         '<summary>'
-        f'<span class="event-id">Event {event_id}</span> '
-        f'<strong>{name}</strong> <span class="position">({x}, {y})</span>'
+        f'<span class="event-id">{event_label} {event_id}</span> '
+        f'<strong>{name}</strong>{position}'
         '</summary>'
         '<div class="event-actions">'
         f'<button type="button" class="copy-command" data-command="{command}">'
-        'Copy teleport + activate command</button>'
-        f'<span class="hint">{escape(switch_note)} '
-        'Requires an active, loaded game map; it cannot run from the title screen.</span>'
+        f'{button_label}</button>'
+        f'<span class="hint">{escape(action_note)} '
+        'Requires an active, loaded game; it cannot run from the title screen.</span>'
         '</div>'
         f'{note_html}{"".join(pages_html)}</details>'
     )
 
 
-def make_html(map_data, map_id):
-    metadata = {
-        key: value
-        for key, value in map_data.items()
-        if key not in ("data", "events")
-    }
-    events = [event for event in map_data["events"] if event is not None]
-    event_html = "\n".join(render_event(event, map_id) for event in events)
+def make_html(data, kind, map_id=None):
+    if kind == "map":
+        metadata = {
+            key: value for key, value in data.items() if key not in ("data", "events")
+        }
+        events = [event for event in data["events"] if event is not None]
+        event_html = "\n".join(render_event(event, map_id) for event in events)
+        title = f"RPG Maker MV Map {map_id} Events"
+        metadata_title = f"Map metadata (map ID {map_id})"
+        intro = (
+            "Search event names, dialogue, image names, conditions, or command "
+            "parameters. The tile layer is omitted because it contains only tile IDs."
+        )
+    else:
+        events = [event for event in data if event is not None]
+        event_html = "\n".join(
+            render_event(event, common_event=True) for event in events
+        )
+        title = "RPG Maker MV Common Events"
+        metadata = {"common_event_count": len(events)}
+        metadata_title = "Common event database"
+        intro = (
+            "Search common event names, dialogue, image names, conditions, or "
+            "command parameters."
+        )
 
     return f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>RPG Maker MV Map Events</title>
+<title>{escape(title)}</title>
 <style>
   :root {{ color-scheme: light dark; font-family: system-ui, sans-serif; }}
   body {{ max-width: 1100px; margin: 2rem auto; padding: 0 1rem; }}
@@ -355,10 +417,9 @@ def make_html(map_data, map_id):
 </style>
 </head>
 <body>
-<h1>RPG Maker MV Map Events</h1>
-<p class="hint">Search event names, dialogue, image names, conditions, or command parameters.
-The tile layer is omitted because it contains only tile IDs.</p>
-<details><summary>Map metadata (map ID {map_id})</summary>
+<h1>{escape(title)}</h1>
+<p class="hint">{escape(intro)}</p>
+<details><summary>{escape(metadata_title)}</summary>
 <pre>{escape(pretty_json(metadata))}</pre></details>
 <label for="search">Find events</label>
 <input id="search" type="search" placeholder="Type to filter events…" autocomplete="off">
@@ -423,13 +484,18 @@ The tile layer is omitted because it contains only tile IDs.</p>
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", type=Path, help="RPG Maker MV map JSON file")
+    parser.add_argument("input", type=Path, help="RPG Maker MV map or CommonEvents JSON file")
     parser.add_argument(
         "-o",
         "--output",
         type=Path,
-        default=Path("map-events.html"),
-        help="HTML output file (default: map-events.html)",
+        help="HTML output file (default: <input-name>-events.html)",
+    )
+    parser.add_argument(
+        "--kind",
+        choices=("auto", "map", "common-events"),
+        default="auto",
+        help="Input type (default: infer from JSON structure)",
     )
     parser.add_argument(
         "--map-id",
@@ -448,21 +514,37 @@ def main():
             f"Invalid JSON at line {error.lineno}, column {error.colno}: {error.msg}"
         )
 
-    if not isinstance(map_data, dict) or not isinstance(map_data.get("events"), list):
-        parser.error("Input does not look like an RPG Maker MV map (missing events list)")
+    kind = args.kind
+    if kind == "auto":
+        if isinstance(map_data, dict) and isinstance(map_data.get("events"), list):
+            kind = "map"
+        elif isinstance(map_data, list):
+            kind = "common-events"
+        else:
+            parser.error("Could not infer input type: expected a map object or common-event array")
 
     map_id = args.map_id
-    if map_id is None:
+    if kind == "map" and (
+        not isinstance(map_data, dict) or not isinstance(map_data.get("events"), list)
+    ):
+        parser.error("Map input must be an object containing an events list")
+    if kind == "common-events" and not isinstance(map_data, list):
+        parser.error("Common-events input must be a JSON array")
+    if kind == "map" and map_id is None:
         match = re.search(r"Map(\d+)", args.input.name, re.IGNORECASE)
         if not match:
             parser.error("Cannot infer map ID; provide it with --map-id")
         map_id = int(match.group(1))
+    if kind == "common-events" and map_id is not None:
+        parser.error("--map-id only applies to map input")
+
+    output_path = args.output or args.input.with_name(f"{args.input.stem}-events.html")
 
     try:
-        args.output.write_text(make_html(map_data, map_id), encoding="utf-8")
+        output_path.write_text(make_html(map_data, kind, map_id), encoding="utf-8")
     except OSError as error:
         parser.error(f"Cannot write output file: {error}")
-    print(f"Wrote {args.output}")
+    print(f"Wrote {output_path}")
 
 
 if __name__ == "__main__":
