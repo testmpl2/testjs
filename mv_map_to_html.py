@@ -196,6 +196,94 @@ def pretty_json(value):
     return json.dumps(value, ensure_ascii=False, indent=2)
 
 
+def describe_command(command, map_names):
+    """Translate commonly confusing numeric command parameters into plain language."""
+    code = command.get("code")
+    params = command.get("parameters", [])
+
+    if code == 121 and len(params) >= 3:
+        first, last, operation = params[:3]
+        action = {0: "turn ON", 1: "turn OFF"}.get(
+            operation, f"use unknown operation {operation}"
+        )
+        if first == last:
+            target = f"Switch #{first}"
+            detail = f"Only Switch #{first} is affected."
+        else:
+            target = f"Switches #{first} through #{last}"
+            detail = f"The range is inclusive: {first}, {first + 1}, ... {last}."
+        return [
+            f"{action.capitalize()} {target}.",
+            detail,
+            f"Raw parameters: start switch {first}, end switch {last}, operation {operation}.",
+        ]
+
+    if code == 201 and len(params) >= 6:
+        designation, map_value, x_value, y_value, direction, fade = params[:6]
+        if designation == 0:
+            map_id, x, y = map_value, x_value, y_value
+            map_name = map_names.get(map_id)
+            destination = (
+                f"Map {map_id} ({map_name})" if map_name else f"Map {map_id}"
+            )
+            location = f"{destination}, tile ({x}, {y})"
+            designation_text = "Destination is specified directly in this command."
+        elif designation == 1:
+            location = (
+                f"map ID from Variable #{map_value}, "
+                f"X from Variable #{x_value}, Y from Variable #{y_value}"
+            )
+            designation_text = "Destination coordinates are read from variables at runtime."
+        else:
+            return [f"Unknown destination designation type: {designation}."]
+
+        directions = {
+            0: "keep the player's current direction",
+            2: "face down",
+            4: "face left",
+            6: "face right",
+            8: "face up",
+        }
+        fades = {0: "fade to black", 1: "fade to white", 2: "no fade"}
+        direction_text = directions.get(direction, f"use unknown direction {direction}")
+        fade_text = fades.get(fade, f"use unknown fade type {fade}")
+        return [
+            f"Transfer the player to {location}.",
+            f"On arrival, {direction_text}; transition: {fade_text}.",
+            designation_text,
+            (
+                "Raw parameters: "
+                f"designation={designation}, map={map_value}, X={x_value}, "
+                f"Y={y_value}, direction={direction}, fade={fade}."
+            ),
+        ]
+
+    return []
+
+
+def describe_conditions(conditions):
+    """Convert event-page condition flags into concise readable requirements."""
+    descriptions = []
+    for number in (1, 2):
+        if conditions.get(f"switch{number}Valid"):
+            switch_id = conditions.get(f"switch{number}Id")
+            descriptions.append(f"Switch #{switch_id} must be ON.")
+    if conditions.get("variableValid"):
+        variable_id = conditions.get("variableId")
+        value = conditions.get("variableValue")
+        descriptions.append(f"Variable #{variable_id} must be at least {value}.")
+    if conditions.get("selfSwitchValid"):
+        channel = conditions.get("selfSwitchCh")
+        descriptions.append(f"Self Switch {channel} must be ON.")
+    if conditions.get("itemValid"):
+        item_id = conditions.get("itemId")
+        descriptions.append(f"Party must possess Item #{item_id}.")
+    if conditions.get("actorValid"):
+        actor_id = conditions.get("actorId")
+        descriptions.append(f"Actor #{actor_id} must be in the party.")
+    return descriptions
+
+
 def required_switch(event):
     """Return a switch condition that can make an event page available."""
     for page in event.get("pages", []):
@@ -263,7 +351,7 @@ def common_event_command(event):
     )
 
 
-def render_command(command, number):
+def render_command(command, number, map_names):
     extra = ""
     if "picture_name" in command:
         extra = (
@@ -277,6 +365,11 @@ def render_command(command, number):
             text_blocks.append(
                 f'<pre class="text-block">{escape(command[key])}</pre>'
             )
+
+    explanation = describe_command(command, map_names)
+    if explanation:
+        items = "".join(f"<li>{escape(line)}</li>" for line in explanation)
+        text_blocks.append(f'<ul class="interpretation">{items}</ul>')
 
     params = command.get("parameters", [])
     if params:
@@ -295,7 +388,8 @@ def render_command(command, number):
     )
 
 
-def render_event(event, map_id=None, common_event=False):
+def render_event(event, map_id=None, common_event=False, map_names=None):
+    map_names = map_names or {}
     event_id = escape(event.get("id", "?"))
     name = escape(event.get("name", "(unnamed)"))
     if common_event:
@@ -331,13 +425,24 @@ def render_event(event, map_id=None, common_event=False):
         trigger = trigger_names.get(page.get("trigger"), "Unknown")
         setup = {key: value for key, value in page.items() if key != "list"}
         commands = readable_commands(page.get("list", []))
+        conditions = describe_conditions(page.get("conditions", {}))
+        conditions_html = ""
+        if conditions:
+            condition_list = "".join(
+                f"<li>{escape(condition)}</li>" for condition in conditions
+            )
+            conditions_html = (
+                '<div class="page-conditions"><strong>Page requirements</strong>'
+                f'<ul class="interpretation">{condition_list}</ul></div>'
+            )
         command_html = "\n".join(
-            render_command(item, number)
+            render_command(item, number, map_names)
             for number, item in enumerate(commands)
         )
         pages_html.append(
             '<details class="page">'
             f'<summary>Page {page_number} — {escape(trigger)} trigger</summary>'
+            f'{conditions_html}'
             '<details class="setup"><summary>Page settings and conditions</summary>'
             f'<pre>{escape(pretty_json(setup))}</pre></details>'
             f'<ol class="commands">{command_html}</ol></details>'
@@ -361,23 +466,35 @@ def render_event(event, map_id=None, common_event=False):
     )
 
 
-def make_html(data, kind, map_id=None):
+def make_html(data, kind, map_id=None, map_names=None):
+    map_names = map_names or {}
     if kind == "map":
         metadata = {
             key: value for key, value in data.items() if key not in ("data", "events")
         }
         events = [event for event in data["events"] if event is not None]
-        event_html = "\n".join(render_event(event, map_id) for event in events)
-        title = f"RPG Maker MV Map {map_id} Events"
-        metadata_title = f"Map metadata (map ID {map_id})"
+        event_html = "\n".join(
+            render_event(event, map_id, map_names=map_names) for event in events
+        )
+        current_map_name = data.get("displayName") or map_names.get(map_id)
+        map_label = (
+            f"Map {map_id} — {current_map_name}"
+            if current_map_name
+            else f"Map {map_id}"
+        )
+        title = f"RPG Maker MV {map_label} Events"
+        metadata_title = f"Map metadata ({map_label})"
         intro = (
             "Search event names, dialogue, image names, conditions, or command "
-            "parameters. The tile layer is omitted because it contains only tile IDs."
+            "parameters. Control Switches and Transfer Player commands include "
+            "plain-language explanations. The tile layer is omitted because it "
+            "contains only tile IDs."
         )
     else:
         events = [event for event in data if event is not None]
         event_html = "\n".join(
-            render_event(event, common_event=True) for event in events
+            render_event(event, common_event=True, map_names=map_names)
+            for event in events
         )
         title = "RPG Maker MV Common Events"
         metadata = {"common_event_count": len(events)}
@@ -410,6 +527,8 @@ def make_html(data, kind, map_id=None):
   pre {{ overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: .7rem; background: #8881; }}
   .commands {{ padding-left: 3.5rem; }}
   .command {{ padding: .5rem 0; border-bottom: 1px solid #8883; }}
+  .interpretation {{ margin: .5rem 0; }}
+  .page-conditions {{ margin: .7rem 0; }}
   .command-number, code, .picture {{ font-family: ui-monospace, monospace; }}
   .picture {{ margin-left: .5rem; }}
   .text-block {{ margin: .4rem 0; }}
@@ -502,6 +621,11 @@ def main():
         type=int,
         help="Map ID; inferred from a filename like Map022.json if omitted",
     )
+    parser.add_argument(
+        "--map-infos",
+        type=Path,
+        help="RPG Maker MapInfos.json; auto-detected beside the input if present",
+    )
     args = parser.parse_args()
 
     try:
@@ -538,10 +662,36 @@ def main():
     if kind == "common-events" and map_id is not None:
         parser.error("--map-id only applies to map input")
 
+    map_infos_path = args.map_infos
+    if map_infos_path is None:
+        candidate = args.input.parent / "MapInfos.json"
+        if candidate.is_file():
+            map_infos_path = candidate
+
+    map_names = {}
+    if map_infos_path is not None:
+        try:
+            with map_infos_path.open(encoding="utf-8") as source:
+                map_infos = json.load(source)
+        except OSError as error:
+            parser.error(f"Cannot read map info file: {error}")
+        except json.JSONDecodeError as error:
+            parser.error(
+                f"Invalid MapInfos JSON at line {error.lineno}, "
+                f"column {error.colno}: {error.msg}"
+            )
+        if not isinstance(map_infos, list):
+            parser.error("MapInfos.json must contain a JSON array")
+        for index, info in enumerate(map_infos):
+            if isinstance(info, dict) and info.get("name"):
+                map_names[index] = info["name"]
+
     output_path = args.output or args.input.with_name(f"{args.input.stem}-events.html")
 
     try:
-        output_path.write_text(make_html(map_data, kind, map_id), encoding="utf-8")
+        output_path.write_text(
+            make_html(map_data, kind, map_id, map_names), encoding="utf-8"
+        )
     except OSError as error:
         parser.error(f"Cannot write output file: {error}")
     print(f"Wrote {output_path}")

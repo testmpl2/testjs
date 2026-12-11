@@ -17,6 +17,18 @@ For maps, the map ID is inferred from filenames such as `Map022_.json`. Use
 python mv_map_to_html.py my-map.json --map-id 22 -o my-map-events.html
 ```
 
+For map names in the page heading and Transfer Player explanations, put the
+game's `MapInfos.json` beside the input file or provide it explicitly:
+
+```sh
+python mv_map_to_html.py Map022_.json --map-infos path/to/MapInfos.json
+```
+
+The HTML explains Control Switches ranges and ON/OFF operations, plus Transfer
+Player destination, direction, fade, and map name when MapInfos is available.
+It also summarizes event-page requirements such as required switches and
+variable thresholds.
+
 The generated page lists event pages and readable commands, and its search box
 filters event names, dialogue, image names, conditions, and parameters. Each
 map event has a **Copy teleport + activate command** button; each common event
