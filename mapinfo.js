@@ -30,6 +30,7 @@
     let markerMap = {};
     let currentMapId = -1;
     let inspectingEvent = false;
+    let inspectedEventId = null;
     let playerReadout = null;
 
     // ==========================================
@@ -162,6 +163,7 @@
         const pages = data.pages;
 
         inspectingEvent = true;
+        inspectedEventId = event.eventId();
         content.innerHTML = "";
 
         const heading = document.createElement("div");
@@ -216,15 +218,22 @@
 
             section.appendChild(
                 makeButton(
-                    "UNLOCK PAGE " + (index + 1),
-                           () => unlockEventPage(event, index)
+                    "PERMANENTLY UNLOCK PAGE " + (index + 1),
+                    () => unlockEventPage(event, index)
+                )
+            );
+
+            section.appendChild(
+                makeButton(
+                    "TEMPORARILY UNLOCK PAGE " + (index + 1),
+                    () => temporarilyUnlockEventPage(event, index)
                 )
             );
 
             content.appendChild(section);
         });
 
-        if (data._mvOriginalConditions) {
+        if (data._mvOriginalConditions || data._mvTemporaryUnlockTimer) {
             content.appendChild(
                 makeButton(
                     "RESTORE ORIGINAL CONDITIONS",
@@ -244,16 +253,42 @@
 
         if (!pages[selected]) return;
 
+        if (!confirm(
+            "Permanently unlock Page " + (selected + 1) +
+            " of Event #" + event.eventId() +
+            " until the original conditions are restored?"
+        )) return;
+
         if (!data._mvOriginalConditions) {
-            data._mvOriginalConditions = pages.map(page =>
-            JSON.parse(JSON.stringify(page.conditions))
+            const originalConditions =
+                data._mvTemporaryUnlockConditions ||
+                pages.map(page => page.conditions);
+
+            data._mvOriginalConditions = JSON.parse(
+                JSON.stringify(originalConditions)
             );
         }
 
-        if (!confirm(
-            "Unlock Page " + (selected + 1) +
-            " of Event #" + event.eventId() + "?"
-        )) return;
+        if (data._mvTemporaryUnlockTimer) {
+            clearTimeout(data._mvTemporaryUnlockTimer);
+            delete data._mvTemporaryUnlockTimer;
+            delete data._mvTemporaryUnlockConditions;
+        }
+
+        disableOtherEventPages(event, selected);
+
+        console.log(
+            "[MV Inspector] Permanently unlocked event",
+            event.eventId(),
+            "page",
+            selected + 1
+        );
+
+        inspectEvent(event);
+    }
+
+    function disableOtherEventPages(event, selected) {
+        const pages = event.event().pages;
 
         pages.forEach(page => {
             const c = page.conditions;
@@ -276,12 +311,71 @@
         }
 
         event.refresh();
+    }
+
+    function temporarilyUnlockEventPage(event, selected) {
+        const data = event.event();
+
+        if (!data.pages[selected]) return;
+
+        const input = prompt(
+            "Temporarily unlock Page " + (selected + 1) +
+            " for how many seconds?",
+            "10"
+        );
+
+        if (input === null) return;
+
+        const seconds = Number(input);
+
+        if (
+            !Number.isSafeInteger(seconds) ||
+            seconds <= 0 ||
+            seconds > 2147483
+        ) {
+            alert("Enter a whole number of seconds between 1 and 2147483.");
+            return;
+        }
+
+        if (data._mvTemporaryUnlockTimer) {
+            clearTimeout(data._mvTemporaryUnlockTimer);
+        } else {
+            data._mvTemporaryUnlockConditions = data.pages.map(page =>
+                JSON.parse(JSON.stringify(page.conditions))
+            );
+        }
+
+        disableOtherEventPages(event, selected);
+
+        data._mvTemporaryUnlockTimer = setTimeout(() => {
+            data.pages.forEach((page, index) => {
+                page.conditions = JSON.parse(
+                    JSON.stringify(data._mvTemporaryUnlockConditions[index])
+                );
+            });
+
+            delete data._mvTemporaryUnlockTimer;
+            delete data._mvTemporaryUnlockConditions;
+            event.refresh();
+
+            console.log(
+                "[MV Inspector] Temporary unlock expired for event",
+                event.eventId()
+            );
+
+            if (inspectingEvent && inspectedEventId === event.eventId()) {
+                inspectEvent(event);
+            }
+        }, seconds * 1000);
 
         console.log(
-            "[MV Inspector] Unlocked event",
+            "[MV Inspector] Temporarily unlocked event",
             event.eventId(),
-                    "page",
-                    selected + 1
+            "page",
+            selected + 1,
+            "for",
+            seconds,
+            "seconds"
         );
 
         inspectEvent(event);
@@ -294,18 +388,23 @@
     function restoreEvent(event) {
         const data = event.event();
 
-        if (!data._mvOriginalConditions) return;
+        if (!data._mvOriginalConditions && !data._mvTemporaryUnlockConditions) return;
 
         if (!confirm("Restore original event conditions?")) {
             return;
         }
 
+        const conditionsToRestore =
+            data._mvOriginalConditions || data._mvTemporaryUnlockConditions;
+
+        if (data._mvTemporaryUnlockTimer) {
+            clearTimeout(data._mvTemporaryUnlockTimer);
+            delete data._mvTemporaryUnlockTimer;
+            delete data._mvTemporaryUnlockConditions;
+        }
+
         data.pages.forEach((page, index) => {
-            page.conditions = JSON.parse(
-                JSON.stringify(
-                    data._mvOriginalConditions[index]
-                )
-            );
+            page.conditions = JSON.parse(JSON.stringify(conditionsToRestore[index]));
         });
 
         delete data._mvOriginalConditions;
@@ -326,11 +425,11 @@
 
     function clearMarkers() {
         window.MVEventMarkers.forEach(sprite => {
-            if (sprite.parent) {
+            if (sprite.parent && sprite.transform) {
                 sprite.parent.removeChild(sprite);
             }
 
-            if (sprite.destroy) {
+            if (sprite.transform && sprite.destroy) {
                 sprite.destroy();
             }
         });
@@ -395,9 +494,30 @@
         if (!scene || !scene._spriteset ||
             !scene._spriteset._tilemap) return;
 
+        const tilemap = scene._spriteset._tilemap;
         const events = $gameMap.events();
 
         events.forEach(event => {
+            const existing = markerMap[event.eventId()];
+
+            if (
+                existing &&
+                (!existing.transform || existing.parent !== tilemap)
+            ) {
+                if (existing.parent && existing.transform) {
+                    existing.parent.removeChild(existing);
+                }
+
+                if (existing.transform && existing.destroy) {
+                    existing.destroy();
+                }
+
+                window.MVEventMarkers = window.MVEventMarkers.filter(
+                    sprite => sprite !== existing
+                );
+                delete markerMap[event.eventId()];
+            }
+
             if (!markerMap[event.eventId()]) {
                 createMarker(event);
             }
@@ -492,101 +612,17 @@
         );
     }
 
-    // ==========================================
-    // PLAYER UNLUCK
-    // ==========================================
-
-    function applyPermanentUnluck() {
-        const actor = window.$gameParty && $gameParty.leader();
-
-        if (!actor) {
-            alert("No party leader available.");
-            return;
-        }
-
-        if (!actor.isAlive()) {
-            alert("The party leader must be alive.");
-            return;
-        }
-
-        const input = prompt(
-            "Reduce the party leader's Luck by how many points?",
-            "1"
-        );
-
-        if (input === null) return;
-
-        const amount = Number(input);
-
-        if (!Number.isSafeInteger(amount) || amount <= 0) {
-            alert("Enter a positive whole number.");
-            return;
-        }
-
-        const reduction = Math.min(amount, actor.param(7));
-
-        if (reduction <= 0) {
-            alert("The party leader's Luck is already at its minimum.");
-            return;
-        }
-
-        actor.addParam(7, -reduction);
-        console.log(
-            "[MV Inspector] Permanently reduced party leader Luck by",
-            reduction
-        );
-        update();
-    }
-
-    function applyTemporaryUnluck() {
-        const actor = window.$gameParty && $gameParty.leader();
-
-        if (!actor) {
-            alert("No party leader available.");
-            return;
-        }
-
-        if (!actor.isAlive()) {
-            alert("The party leader must be alive.");
-            return;
-        }
-
-        const input = prompt(
-            "Apply temporary unluck for how many battle turns?",
-            "3"
-        );
-
-        if (input === null) return;
-
-        const turns = Number(input);
-
-        if (!Number.isSafeInteger(turns) || turns <= 0) {
-            alert("Enter a positive whole number of turns.");
-            return;
-        }
-
-        actor.addDebuff(7, turns);
-        console.log(
-            "[MV Inspector] Applied temporary Luck debuff for",
-            turns,
-            "battle turns"
-        );
-        update();
-    }
-
     function updatePlayerReadout() {
-        if (!playerReadout || !window.$gamePlayer || !window.$gameParty) return;
+        if (!playerReadout || !window.$gamePlayer) return;
 
         const player = $gamePlayer;
-        const actor = $gameParty.leader();
 
         playerReadout.textContent = [
             `X:            ${player.x}`,
             `Y:            ${player.y}`,
             `Real X:       ${player._realX}`,
             `Real Y:       ${player._realY}`,
-            `Direction:    ${player.direction()}`,
-            `Luck:         ${actor ? actor.param(7) : "N/A"}`
+            `Direction:    ${player.direction()}`
         ].join("\n");
     }
 
@@ -601,6 +637,7 @@
         }
 
         inspectingEvent = false;
+        inspectedEventId = null;
         const map = $gameMap;
         const data = $dataMap;
 
@@ -653,13 +690,6 @@
         content.appendChild(
             document.createTextNode("\n" + linesAfterPlayer.join("\n"))
         );
-        content.appendChild(
-            makeButton("PERMANENT UNLUCK", applyPermanentUnluck)
-        );
-        content.appendChild(
-            makeButton("TEMPORARY UNLUCK (1 LEVEL)", applyTemporaryUnluck)
-        );
-
         updatePlayerReadout();
     }
 
