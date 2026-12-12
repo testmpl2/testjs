@@ -29,6 +29,8 @@
 
     let markerMap = {};
     let currentMapId = -1;
+    let inspectingEvent = false;
+    let playerReadout = null;
 
     // ==========================================
     // PANEL
@@ -159,6 +161,7 @@
         const data = event.event();
         const pages = data.pages;
 
+        inspectingEvent = true;
         content.innerHTML = "";
 
         const heading = document.createElement("div");
@@ -490,6 +493,104 @@
     }
 
     // ==========================================
+    // PLAYER UNLUCK
+    // ==========================================
+
+    function applyPermanentUnluck() {
+        const actor = window.$gameParty && $gameParty.leader();
+
+        if (!actor) {
+            alert("No party leader available.");
+            return;
+        }
+
+        if (!actor.isAlive()) {
+            alert("The party leader must be alive.");
+            return;
+        }
+
+        const input = prompt(
+            "Reduce the party leader's Luck by how many points?",
+            "1"
+        );
+
+        if (input === null) return;
+
+        const amount = Number(input);
+
+        if (!Number.isSafeInteger(amount) || amount <= 0) {
+            alert("Enter a positive whole number.");
+            return;
+        }
+
+        const reduction = Math.min(amount, actor.param(7));
+
+        if (reduction <= 0) {
+            alert("The party leader's Luck is already at its minimum.");
+            return;
+        }
+
+        actor.addParam(7, -reduction);
+        console.log(
+            "[MV Inspector] Permanently reduced party leader Luck by",
+            reduction
+        );
+        update();
+    }
+
+    function applyTemporaryUnluck() {
+        const actor = window.$gameParty && $gameParty.leader();
+
+        if (!actor) {
+            alert("No party leader available.");
+            return;
+        }
+
+        if (!actor.isAlive()) {
+            alert("The party leader must be alive.");
+            return;
+        }
+
+        const input = prompt(
+            "Apply temporary unluck for how many battle turns?",
+            "3"
+        );
+
+        if (input === null) return;
+
+        const turns = Number(input);
+
+        if (!Number.isSafeInteger(turns) || turns <= 0) {
+            alert("Enter a positive whole number of turns.");
+            return;
+        }
+
+        actor.addDebuff(7, turns);
+        console.log(
+            "[MV Inspector] Applied temporary Luck debuff for",
+            turns,
+            "battle turns"
+        );
+        update();
+    }
+
+    function updatePlayerReadout() {
+        if (!playerReadout || !window.$gamePlayer || !window.$gameParty) return;
+
+        const player = $gamePlayer;
+        const actor = $gameParty.leader();
+
+        playerReadout.textContent = [
+            `X:            ${player.x}`,
+            `Y:            ${player.y}`,
+            `Real X:       ${player._realX}`,
+            `Real Y:       ${player._realY}`,
+            `Direction:    ${player.direction()}`,
+            `Luck:         ${actor ? actor.param(7) : "N/A"}`
+        ].join("\n");
+    }
+
+    // ==========================================
     // MAP INFORMATION
     // ==========================================
 
@@ -499,8 +600,8 @@
             return;
         }
 
+        inspectingEvent = false;
         const map = $gameMap;
-        const player = $gamePlayer;
         const data = $dataMap;
 
         const events = map.events();
@@ -512,42 +613,54 @@
 
         updateMarkers();
 
-        const lines = [
+        const linesBeforePlayer = [
             "MAP INFORMATION",
             "------------------------",
             `Map ID:       ${map.mapId()}`,
- `Map Name:     ${$dataMapInfos[map.mapId()]?.name || data.displayName || "(unnamed)"}`,
- `Width:        ${map.width()}`,
- `Height:       ${map.height()}`,
- `Scroll Type:  ${data.scrollType}`,
- "",
- "PLAYER",
- "------------------------",
- `X:            ${player.x}`,
- `Y:            ${player.y}`,
- `Real X:       ${player._realX}`,
- `Real Y:       ${player._realY}`,
- `Direction:    ${player.direction()}`,
- "",
- "MAP STATE",
- "------------------------",
- `Events:       ${events.length}`,
- `Vehicles:     ${map.vehicles().length}`,
- `Tileset ID:   ${map.tilesetId()}`,
- `Encounter:    ${map.encounterList().length}`,
- `Passage:      ${map.isPassable(player.x, player.y, 2)}`,
- "",
- "EVENT LIST",
- "------------------------",
- ...events.map(e =>
- `#${e.eventId()} ${e.event().name} (${e.x}, ${e.y})`
- ),
- "",
- "CTRL + LEFT CLICK",
- "ON AN EVENT MARKER TO INSPECT"
+            `Map Name:     ${$dataMapInfos[map.mapId()]?.name || data.displayName || "(unnamed)"}`,
+            `Width:        ${map.width()}`,
+            `Height:       ${map.height()}`,
+            `Scroll Type:  ${data.scrollType}`,
+            "",
+            "PLAYER",
+            "------------------------"
         ];
 
-        content.textContent = lines.join("\n");
+        const linesAfterPlayer = [
+            "",
+            "MAP STATE",
+            "------------------------",
+            `Events:       ${events.length}`,
+            `Vehicles:     ${map.vehicles().length}`,
+            `Tileset ID:   ${map.tilesetId()}`,
+            `Encounter:    ${map.encounterList().length}`,
+            `Passage:      ${map.isPassable($gamePlayer.x, $gamePlayer.y, 2)}`,
+            "",
+            "EVENT LIST",
+            "------------------------",
+            ...events.map(e =>
+                `#${e.eventId()} ${e.event().name} (${e.x}, ${e.y})`
+            ),
+            "",
+            "CTRL + LEFT CLICK",
+            "ON AN EVENT MARKER TO INSPECT"
+        ];
+
+        content.textContent = linesBeforePlayer.join("\n");
+
+        playerReadout = document.createElement("div");
+        content.appendChild(playerReadout);
+        content.appendChild(
+            document.createTextNode("\n" + linesAfterPlayer.join("\n"))
+        );
+        content.appendChild(
+            makeButton("PERMANENT UNLUCK", applyPermanentUnluck)
+        );
+        content.appendChild(
+            makeButton("TEMPORARY UNLUCK (1 LEVEL)", applyTemporaryUnluck)
+        );
+
+        updatePlayerReadout();
     }
 
     // ==========================================
@@ -572,7 +685,20 @@
             return;
         }
 
-        updateMarkers();
+        if (
+            !inspectingEvent &&
+            window.$gameMap &&
+            $dataMap &&
+            currentMapId !== $gameMap.mapId()
+        ) {
+            update();
+        } else {
+            updateMarkers();
+
+            if (!inspectingEvent) {
+                updatePlayerReadout();
+            }
+        }
     }, 250);
 
     console.log(
